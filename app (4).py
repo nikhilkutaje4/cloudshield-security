@@ -21,14 +21,45 @@ from flask import jsonify
 from ids.predict import (predict_traffic, get_metadata, 
                           SAMPLE_TRAFFIC, THREAT_LEVELS, 
                           ATTACK_DESCRIPTIONS)
+from flask import Response
+from werkzeug.middleware.proxy_fix import ProxyFix
+from webauthn import (generate_registration_options, verify_registration_response,
+                      generate_authentication_options, verify_authentication_response,
+                      options_to_json)
+from webauthn.helpers import bytes_to_base64url, base64url_to_bytes
+from webauthn.helpers.structs import (AuthenticatorSelectionCriteria, AuthenticatorAttachment,
+                                      UserVerificationRequirement, ResidentKeyRequirement,
+                                      PublicKeyCredentialDescriptor)
 
 # ── App Setup ──────────────────────────────────────────────
 app = Flask(__name__)
-app.secret_key = os.environ.get('SECRET_KEY', os.urandom(24))
+# Render terminates HTTPS at its proxy; trust forwarded host/scheme so
+# WebAuthn origin checks see https://<your-domain>
+app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
+# IMPORTANT: set a fixed SECRET_KEY in Render's env vars. With several
+# gunicorn workers a random key per worker breaks sessions (and the
+# WebAuthn challenge stored in the session).
+app.secret_key = os.environ.get('SECRET_KEY') or os.urandom(24)
+if not os.environ.get('SECRET_KEY'):
+    print("[!] WARNING: SECRET_KEY env var not set - sessions and WebAuthn "
+          "challenges will break across workers/restarts.")
+
+# Secure session cookies (Render serves everything over HTTPS)
+app.config.update(
+    SESSION_COOKIE_SECURE=os.environ.get('FLASK_ENV') == 'production'
+                          or bool(os.environ.get('RENDER')),
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+)
+
+# SQLite location. On Render the default disk is wiped on every deploy/restart,
+# which deletes users AND enrolled fingerprints. Attach a Render Disk and set
+# DATABASE_PATH to a file on it, e.g. /var/data/users.db
+DB_PATH = os.environ.get('DATABASE_PATH', 'database/users.db')
 
 # ── Ensure runtime folders exist (fresh filesystem on Render) ──
 os.makedirs('logs', exist_ok=True)
-os.makedirs('database', exist_ok=True)
+os.makedirs(os.path.dirname(DB_PATH) or '.', exist_ok=True)
 
 # ── Logging Setup ──────────────────────────────────────────
 logging.basicConfig(
@@ -44,7 +75,7 @@ logging.basicConfig(
 
 # ── Database Setup ─────────────────────────────────────────
 def get_db():
-    conn = sqlite3.connect('database/users.db')
+    conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -87,6 +118,17 @@ def init_db():
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             is_file INTEGER DEFAULT 0,
             original_filename TEXT,
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        )
+    ''')
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS webauthn_credentials (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            credential_id TEXT UNIQUE NOT NULL,
+            public_key TEXT NOT NULL,
+            sign_count INTEGER DEFAULT 0,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users(id)
         )
     ''')
@@ -318,20 +360,27 @@ def verify_otp_route():
 
     return render_template('otp.html', username=username)
 
-# ── LOGIN STEP 3: Fingerprint (SIMULATED) ──────────────────
-# Software simulation of a fingerprint factor, for demonstration.
-# Enrolment creates a random "fingerprint template", stores only its
-# SHA-256 hash (users.fingerprint_hash) and hands the template to the
-# browser. A "scan" re-presents the template and the server compares
-# hashes. No real biometric is captured.
+# ── LOGIN STEP 3: Fingerprint (REAL — WebAuthn) ────────────
+# Uses the browser's WebAuthn API: the device's own fingerprint sensor /
+# Windows Hello / Touch ID / Face ID unlocks a private key that never
+# leaves the device. The server stores only the PUBLIC key and verifies a
+# signed challenge. Requires HTTPS (or localhost).
 
-def _fp_hash(template):
-    return hashlib.sha256(template.encode()).hexdigest()
+RP_NAME = 'CloudShield'
 
-def _fp_user():
+def _rp_id():
+    return os.environ.get('WEBAUTHN_RP_ID') or request.host.split(':')[0]
+
+def _origin():
+    return os.environ.get('WEBAUTHN_ORIGIN') or f"{request.scheme}://{request.host}"
+
+def _fp_user(for_enroll=False):
     """Who may enrol/scan right now?
       - a new user finishing registration (setup_user), or
       - a user who passed password + OTP (pending_user + otp_verified).
+    With for_enroll=True, an existing account that ALREADY has a fingerprint
+    is refused unless this is first-time setup - otherwise anyone holding
+    just password + OTP could enrol their own device and pass factor 3.
     Returns the users row, or None."""
     username = (session.get('setup_user')
                 or (session.get('pending_user') if session.get('otp_verified') else None))
@@ -340,86 +389,150 @@ def _fp_user():
     conn = get_db()
     user = conn.execute('SELECT * FROM users WHERE username = ?', (username,)).fetchone()
     conn.close()
+    if for_enroll and user and not session.get('setup_user') and _user_creds(user['id']):
+        return None
     return user
+
+def _user_creds(user_id):
+    conn = get_db()
+    rows = conn.execute('SELECT * FROM webauthn_credentials WHERE user_id = ?', (user_id,)).fetchall()
+    conn.close()
+    return rows
 
 @app.route('/verify-fingerprint')
 def verify_fingerprint_route():
     if 'pending_user' not in session or not session.get('otp_verified'):
         return redirect(url_for('login'))
-
-    conn = get_db()
-    user = conn.execute(
-        'SELECT fingerprint_hash FROM users WHERE username = ?', (session['pending_user'],)
-    ).fetchone()
-    conn.close()
-    has_fingerprint = bool(user and user['fingerprint_hash'])
-
+    has_fingerprint = len(_user_creds(session['pending_user_id'])) > 0
     return render_template('fingerprint.html',
                            username=session['pending_user'],
                            has_fingerprint=has_fingerprint)
 
-@app.route('/fingerprint/enroll', methods=['POST'])
-def fingerprint_enroll():
-    user = _fp_user()
+# ── Enrol: step 1 — send options/challenge to the browser ──
+@app.route('/webauthn/register/options', methods=['POST'])
+def webauthn_register_options():
+    user = _fp_user(for_enroll=True)
     if not user:
-        return jsonify(error='Session expired or user not found. Please register or log in again.'), 401
+        return jsonify(error='Fingerprint enrolment is not allowed right now. '
+                             'Please register or log in again.'), 401
+    options = generate_registration_options(
+        rp_id=_rp_id(), rp_name=RP_NAME,
+        user_id=str(user['id']).encode(), user_name=user['username'],
+        authenticator_selection=AuthenticatorSelectionCriteria(
+            authenticator_attachment=AuthenticatorAttachment.PLATFORM,
+            resident_key=ResidentKeyRequirement.DISCOURAGED,
+            user_verification=UserVerificationRequirement.REQUIRED),
+        exclude_credentials=[PublicKeyCredentialDescriptor(id=base64url_to_bytes(c['credential_id']))
+                             for c in _user_creds(user['id'])],
+    )
+    session['webauthn_challenge'] = bytes_to_base64url(options.challenge)
+    return Response(options_to_json(options), mimetype='application/json')
 
+# ── Enrol: step 2 — verify and store the public key ──
+@app.route('/webauthn/register/verify', methods=['POST'])
+def webauthn_register_verify():
+    user = _fp_user(for_enroll=True)
+    challenge = session.pop('webauthn_challenge', None)
+    if not user or not challenge:
+        return jsonify(error='Session expired. Please try again.'), 401
     ip = request.remote_addr
-    template = secrets.token_hex(32)          # simulated fingerprint template
-    fp_hash = _fp_hash(template)
+    try:
+        v = verify_registration_response(
+            credential=request.get_json(),
+            expected_challenge=base64url_to_bytes(challenge),
+            expected_rp_id=_rp_id(), expected_origin=_origin(),
+            require_user_verification=True)
+    except Exception as e:
+        logging.warning(f"WEBAUTHN ENROLL FAILED | User: {user['username']} | {e}")
+        return jsonify(error=f'Enrolment failed: {e}'), 400
 
     conn = get_db()
-    conn.execute('UPDATE users SET fingerprint_hash = ? WHERE id = ?', (fp_hash, user['id']))
+    conn.execute('''INSERT INTO webauthn_credentials (user_id, credential_id, public_key, sign_count)
+                    VALUES (?, ?, ?, ?)''',
+                 (user['id'], bytes_to_base64url(v.credential_id),
+                  bytes_to_base64url(v.credential_public_key), v.sign_count))
     conn.commit()
     conn.close()
 
-    logging.info(f"FINGERPRINT ENROLLED (simulated) | User: {user['username']} | IP: {ip}")
-    log_action(user['username'], 'Fingerprint Enrolled', ip, 'Normal')
+    logging.info(f"FINGERPRINT ENROLLED (WebAuthn) | User: {user['username']} | IP: {ip}")
+    log_action(user['username'], 'Fingerprint Enrolled (WebAuthn)', ip, 'Normal')
 
-    # The template lives on the user's device (browser); the server keeps only the hash.
     if session.get('setup_user') == user['username']:
         for k in ('setup_user', 'setup_secret'):
             session.pop(k, None)
         next_url = url_for('login')
     else:
         next_url = url_for('verify_fingerprint_route')
+    return jsonify(ok=True, redirect=next_url)
 
-    return jsonify(ok=True, template=template, fingerprint_id=fp_hash[:16],
-                   redirect=next_url)
-
-@app.route('/fingerprint/verify', methods=['POST'])
-def fingerprint_verify():
+# ── Login: step 1 — send challenge ──
+@app.route('/webauthn/login/options', methods=['POST'])
+def webauthn_login_options():
     if 'pending_user' not in session or not session.get('otp_verified'):
         return jsonify(error='Complete password and OTP first'), 401
+    creds = _user_creds(session['pending_user_id'])
+    if not creds:
+        return jsonify(error='No fingerprint enrolled yet', enrol=True), 404
+    options = generate_authentication_options(
+        rp_id=_rp_id(),
+        allow_credentials=[PublicKeyCredentialDescriptor(id=base64url_to_bytes(c['credential_id']))
+                           for c in creds],
+        user_verification=UserVerificationRequirement.REQUIRED)
+    session['webauthn_challenge'] = bytes_to_base64url(options.challenge)
+    return Response(options_to_json(options), mimetype='application/json')
+
+# ── Login: step 2 — verify the signed challenge ──
+@app.route('/webauthn/login/verify', methods=['POST'])
+def webauthn_login_verify():
+    if 'pending_user' not in session or not session.get('otp_verified'):
+        return jsonify(error='Complete password and OTP first'), 401
+    challenge = session.pop('webauthn_challenge', None)
+    if not challenge:
+        return jsonify(error='Challenge expired. Try again.'), 400
 
     username = session['pending_user']
+    user_id = session['pending_user_id']
     ip = request.remote_addr
-    body = request.get_json(silent=True) or {}
-    template = body.get('template', '')
+    body = request.get_json() or {}
 
     conn = get_db()
-    user = conn.execute('SELECT * FROM users WHERE username = ?', (username,)).fetchone()
+    cred = conn.execute(
+        'SELECT * FROM webauthn_credentials WHERE credential_id = ? AND user_id = ?',
+        (body.get('id', ''), user_id)).fetchone()
     conn.close()
-
-    if not user or not user['fingerprint_hash']:
-        return jsonify(error='No fingerprint enrolled yet', enrol=True), 404
-
-    if not template or not hmac.compare_digest(_fp_hash(template), user['fingerprint_hash']):
-        logging.warning(f"FINGERPRINT FAILED (simulated) | User: {username} | IP: {ip}")
+    if not cred:
+        logging.warning(f"FINGERPRINT FAILED (unknown credential) | User: {username} | IP: {ip}")
         log_action(username, 'Fingerprint Failed', ip, 'High')
         return jsonify(error='Fingerprint not recognised.'), 401
 
+    try:
+        v = verify_authentication_response(
+            credential=body,
+            expected_challenge=base64url_to_bytes(challenge),
+            expected_rp_id=_rp_id(), expected_origin=_origin(),
+            credential_public_key=base64url_to_bytes(cred['public_key']),
+            credential_current_sign_count=cred['sign_count'],
+            require_user_verification=True)
+    except Exception as e:
+        logging.warning(f"WEBAUTHN FAILED | User: {username} | IP: {ip} | {e}")
+        log_action(username, 'Fingerprint Failed', ip, 'High')
+        return jsonify(error='Fingerprint verification failed.'), 401
+
+    conn = get_db()
+    conn.execute('UPDATE webauthn_credentials SET sign_count = ? WHERE id = ?',
+                 (v.new_sign_count, cred['id']))
+    conn.commit()
+    conn.close()
+
     # ✅ ALL 3 FACTORS PASSED
     session['username'] = username
-    session['user_id'] = user['id']
-    session.pop('pending_user', None)
-    session.pop('pending_user_id', None)
-    session.pop('otp_verified', None)
+    session['user_id'] = user_id
+    for k in ('pending_user', 'pending_user_id', 'otp_verified'):
+        session.pop(k, None)
 
     logging.info(f"3FA SUCCESS | User: {username} | IP: {ip}")
     log_action(username, '3-Factor Login Success', ip, 'Normal')
-    return jsonify(ok=True, match_score=round(random.uniform(96.0, 99.9), 1),
-                   redirect=url_for('dashboard'))
+    return jsonify(ok=True, redirect=url_for('dashboard'))
 
 
 # ── DASHBOARD ──────────────────────────────────────────────
@@ -868,9 +981,15 @@ def api_ids_analyze():
     Accepts network traffic features and returns ML analysis.
     Also logs everything as if it was a real incoming attack.
     """
+    # Optional shared secret: set IDS_API_KEY on Render and send it from the
+    # attacker simulator as header "X-API-Key". If unset, the endpoint stays open.
+    api_key = os.environ.get('IDS_API_KEY')
+    if api_key and not hmac.compare_digest(request.headers.get('X-API-Key', ''), api_key):
+        return jsonify({'error': 'Unauthorized'}), 401
+
     try:
         data = request.get_json()
-        
+
         if not data:
             return jsonify({'error': 'No data provided'}), 400
         
@@ -899,15 +1018,9 @@ def api_ids_analyze():
                   f"(RF: {result['rf']['prediction']}, "
                   f"AE: {'Anomaly' if result['ae']['is_anomaly'] else 'Normal'})")
         
-        conn = get_db()
-        conn.execute(
-            '''INSERT INTO logs (username, action, ip_address, threat_level)
-               VALUES (?, ?, ?, ?)''',
-            ('EXTERNAL', action, source_ip, result['verdict_level'])
-        )
-        conn.commit()
-        conn.close()
-        
+        # Use log_action so the entry joins the tamper-evident hash chain
+        log_action('EXTERNAL', action, source_ip, result['verdict_level'])
+
         if result['verdict_level'] == 'High':
             logging.warning(f"EXTERNAL ATTACK DETECTED | {attack_name} | "
                             f"Source: {source_ip}")
