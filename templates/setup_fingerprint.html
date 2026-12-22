@@ -20,32 +20,29 @@
 </style>
 </head>
 <body>
-<div class="card" id="card" data-username="{{ username }}">
+<div class="card" id="card">
   <h1>Enrol your fingerprint</h1>
-  <p>Hi {{ username }}. Tap the pad to register your fingerprint on this device.</p>
+  <p>Hi {{ username }}. Tap the pad and use this device's fingerprint sensor, Windows Hello or Touch ID.</p>
   <div class="pad" id="pad">🖐️</div>
-  <button id="btn">Scan fingerprint</button>
+  <button id="btn">Enrol fingerprint</button>
   <div id="msg"></div>
-  <small>Simulated biometric for demonstration. No real fingerprint is captured or stored.</small>
+  <small>Your fingerprint never leaves this device. Only a public key is stored on the server.</small>
 </div>
+<script src="{{ url_for('static', filename='webauthn.js') }}"></script>
 <script>
-const USERNAME = document.getElementById('card').dataset.username;
 const pad = document.getElementById('pad'), btn = document.getElementById('btn'), msg = document.getElementById('msg');
+function say(t, c){ msg.className = c || ''; msg.textContent = t; }
 
 async function enrol(){
-  btn.disabled = true; pad.classList.add('scanning'); msg.className=''; msg.textContent='Scanning…';
-  await new Promise(r => setTimeout(r, 1500));            // fake scan delay
+  btn.disabled = true; pad.classList.add('scanning'); say('Waiting for your fingerprint…');
   try{
-    const res = await fetch('/fingerprint/enroll', {method:'POST', credentials:'same-origin'});
-    const data = await res.json();
-    if(!res.ok) throw new Error(data.error || 'Enrolment failed');
-    try{ localStorage.setItem('cs_fp_' + USERNAME, data.template); }catch(e){}
-    pad.classList.remove('scanning'); pad.classList.add('done'); pad.textContent='✅';
-    msg.className='ok'; msg.textContent='Fingerprint enrolled (ID ' + data.fingerprint_id + '). Redirecting…';
-    setTimeout(() => location.href = data.redirect, 1400);
+    const r = await enrollFingerprint();
+    pad.classList.remove('scanning'); pad.classList.add('done'); pad.textContent = '✅';
+    say('Fingerprint enrolled. Redirecting…', 'ok');
+    setTimeout(() => location.href = r.redirect, 1200);
   }catch(e){
-    pad.classList.remove('scanning'); btn.disabled=false;
-    msg.className='err'; msg.textContent = e.message;
+    pad.classList.remove('scanning'); btn.disabled = false;
+    say(e.name === 'NotAllowedError' ? 'Cancelled or timed out. Try again.' : e.message, 'err');
   }
 }
 btn.onclick = pad.onclick = () => { if(!btn.disabled) enrol(); };

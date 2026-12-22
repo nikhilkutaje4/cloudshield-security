@@ -20,52 +20,31 @@
 </style>
 </head>
 <body>
-<div class="card" id="card" data-username="{{ username }}">
+<div class="card" id="card">
   <h1>Step 3 · Fingerprint</h1>
-  <p>Hi {{ username }}. Scan your fingerprint to finish signing in.</p>
+  <p>Hi {{ username }}. {% if has_fingerprint %}Scan your fingerprint to finish signing in.{% else %}No fingerprint enrolled yet. Enrol this device to continue.{% endif %}</p>
   <div class="pad" id="pad">🖐️</div>
-  <button id="btn">Scan fingerprint</button>
+  <button id="btn">{% if has_fingerprint %}Scan fingerprint{% else %}Enrol fingerprint{% endif %}</button>
   <div id="msg"></div>
-  <small>Simulated biometric for demonstration. No real fingerprint is captured or stored.</small>
+  <small>Your fingerprint never leaves this device. The server only verifies a signed challenge.</small>
 </div>
+<script src="{{ url_for('static', filename='webauthn.js') }}"></script>
 <script>
-const USERNAME = document.getElementById('card').dataset.username;
+const HAS_FP = {{ 'true' if has_fingerprint else 'false' }};
 const pad = document.getElementById('pad'), btn = document.getElementById('btn'), msg = document.getElementById('msg');
-
-function say(text, cls){ msg.className = cls || ''; msg.textContent = text; }
-
-async function enrolHere(){
-  const res = await fetch('/fingerprint/enroll', {method:'POST', credentials:'same-origin'});
-  const data = await res.json();
-  if(!res.ok) throw new Error(data.error || 'Enrolment failed');
-  try{ localStorage.setItem('cs_fp_' + USERNAME, data.template); }catch(e){}
-  return data.template;
-}
+function say(t, c){ msg.className = c || ''; msg.textContent = t; }
 
 async function scan(){
-  btn.disabled = true; pad.classList.add('scanning'); say('Scanning…');
-  await new Promise(r => setTimeout(r, 1500));            // fake scan delay
+  btn.disabled = true; pad.classList.add('scanning'); say('Waiting for your fingerprint…');
   try{
-    let template = null;
-    try{ template = localStorage.getItem('cs_fp_' + USERNAME); }catch(e){}
-    if(!template){                                         // no fingerprint stored on this device
-      say('No fingerprint on this device. Enrolling it now…');
-      template = await enrolHere();
-    }
-    const res = await fetch('/fingerprint/verify', {
-      method:'POST', credentials:'same-origin',
-      headers:{'Content-Type':'application/json'}, body: JSON.stringify({template})
-    });
-    const data = await res.json();
-    if(!res.ok){
-      if(data.enrol){ template = await enrolHere(); return scan(); }
-      throw new Error(data.error || 'Verification failed');
-    }
-    pad.classList.remove('scanning'); pad.classList.add('done'); pad.textContent='✅';
-    say('Match ' + data.match_score + '% · Access granted', 'ok');
-    setTimeout(() => location.href = data.redirect, 1200);
+    const r = HAS_FP ? await verifyFingerprint() : await enrollFingerprint();
+    pad.classList.remove('scanning'); pad.classList.add('done'); pad.textContent = '✅';
+    say(HAS_FP ? 'Access granted' : 'Fingerprint enrolled. Now scan it to sign in.', 'ok');
+    setTimeout(() => location.href = r.redirect, 1000);
   }catch(e){
-    pad.classList.remove('scanning'); btn.disabled = false; say(e.message, 'err');
+    pad.classList.remove('scanning'); btn.disabled = false;
+    if(e.data && e.data.enrol){ location.reload(); return; }
+    say(e.name === 'NotAllowedError' ? 'Cancelled or timed out. Try again.' : e.message, 'err');
   }
 }
 btn.onclick = pad.onclick = () => { if(!btn.disabled) scan(); };
