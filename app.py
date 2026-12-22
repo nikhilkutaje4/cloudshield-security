@@ -703,6 +703,10 @@ def vault_upload():
         return redirect(url_for('vault'))
 
     file_bytes = file.read()
+    logging.info(f"UPLOAD | {filename} | received={len(file_bytes)} bytes")
+    if not file_bytes:
+        flash('The uploaded file is empty (0 bytes).', 'error')
+        return redirect(url_for('vault'))
     if len(file_bytes) > MAX_VAULT_FILE_SIZE:
         flash('File too large — 10 MB limit.', 'error')
         return redirect(url_for('vault'))
@@ -764,8 +768,19 @@ def vault_download(item_id):
         return redirect(url_for('vault'))
 
     algo = item['algorithm'] or 'AES-256-GCM'
-    b64_data = adaptive_decrypt(item['encrypted_data'], algo)
-    file_bytes = base64.b64decode(b64_data)
+    try:
+        b64_data = adaptive_decrypt(item['encrypted_data'], algo)
+        # adaptive_decrypt reports failures as text; validate=True rejects it
+        if b64_data.startswith('['):
+            raise ValueError(b64_data)
+        file_bytes = base64.b64decode(b64_data, validate=True)
+        if not file_bytes:
+            raise ValueError('the stored file is empty')
+        logging.info(f"DOWNLOAD | item={item_id} | algo={algo} | bytes={len(file_bytes)}")
+    except Exception as e:
+        logging.exception(f"DOWNLOAD FAILED | item={item_id} | algo={algo}")
+        flash(f'Could not download this file: {e}', 'error')
+        return redirect(url_for('vault'))
 
     log_action(session['username'],
                f"Vault File Download: {item['original_filename']}",
