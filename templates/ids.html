@@ -284,7 +284,7 @@
         /* ML Model Info */
         .model-bar {
             display: grid;
-            grid-template-columns: repeat(4, 1fr);
+            grid-template-columns: repeat(2, 1fr);
             gap: 1px;
             background: var(--border);
             border: 1px solid var(--border);
@@ -956,14 +956,6 @@
 
             <!-- ML Model Info -->
             <div class="model-bar">
-                <div class="model-cell">
-                    <div class="lbl">MODEL_A · RF</div>
-                    <div class="val acc">{{ '%.2f' % (metadata.accuracy * 100) }}%</div>
-                </div>
-                <div class="model-cell">
-                    <div class="lbl">MODEL_B · AE</div>
-                    <div class="val acc">{{ '%.2f' % (ae_metadata.overall_accuracy * 100) }}%</div>
-                </div>
                 <div class="model-cell">
                     <div class="lbl">FEATURES</div>
                     <div class="val cyan">{{ metadata.n_features }}</div>
